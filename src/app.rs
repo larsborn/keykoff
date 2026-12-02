@@ -57,15 +57,35 @@ pub struct KeykoffApp {
     pub dialog_members: Vec<String>,
     pub dialog_member_input: String,
     pub dialog_suggestion_index: usize,
+    /// Put keyboard focus back into the member box on the next frame (a
+    /// single-line TextEdit gives focus up on Enter).
+    pub focus_member_input: bool,
+
+    /// Entry whose Delete button was clicked once; a second click deletes.
+    /// Cleared on every mode change.
+    pub delete_armed: Option<usize>,
+
+    /// Last overlay size sent to the window, so it is only sent on change
+    /// (every viewport command forces a repaint).
+    pub overlay_size_sent: Option<egui::Vec2>,
 
     // Config list tab state
     pub config_tab: ConfigTab,
+    /// Problem report shown at the top of the settings window (failed save,
+    /// rejected hotkey, unusable config file at startup). The release build
+    /// has no console, so this is the only place the user can see these.
+    pub notice: Option<String>,
+    /// Set while Positioning values are changed but not yet written (saved
+    /// once the drag ends): the (x, y, width) to go back to if the save fails.
+    pub positioning_before: Option<(f32, f32, f32)>,
 
     // System integration (kept alive by being stored)
     _tray_icon: TrayIcon,
     tray_state: TrayState,
     hotkey_manager: GlobalHotKeyManager,
     hotkey: HotKey,
+    /// False when `hotkey` could not be registered (another app owns it).
+    pub hotkey_registered: bool,
 
     // Event receivers (forwarded from set_event_handler callbacks)
     menu_rx: mpsc::Receiver<MenuEvent>,
@@ -73,12 +93,15 @@ pub struct KeykoffApp {
 }
 
 impl KeykoffApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: AppConfig,
+        notice: Option<String>,
         tray_icon: TrayIcon,
         tray_state: TrayState,
         hotkey_manager: GlobalHotKeyManager,
         hotkey: HotKey,
+        hotkey_registered: bool,
         menu_rx: mpsc::Receiver<MenuEvent>,
         hotkey_rx: mpsc::Receiver<GlobalHotKeyEvent>,
     ) -> Self {
@@ -102,11 +125,17 @@ impl KeykoffApp {
             dialog_members: Vec::new(),
             dialog_member_input: String::new(),
             dialog_suggestion_index: 0,
+            focus_member_input: false,
+            delete_armed: None,
+            overlay_size_sent: None,
             config_tab: ConfigTab::default(),
+            notice,
+            positioning_before: None,
             _tray_icon: tray_icon,
             tray_state,
             hotkey_manager,
             hotkey,
+            hotkey_registered,
             menu_rx,
             hotkey_rx,
         }
@@ -119,6 +148,7 @@ impl KeykoffApp {
                 self.filtered_indices.clear();
                 self.selected_index = 0;
                 self.needs_focus = true;
+                self.overlay_size_sent = None;
             }
             AppMode::NewConfig | AppMode::EditConfig { .. }
             | AppMode::NewGroup | AppMode::EditGroup { .. } => {
@@ -126,12 +156,17 @@ impl KeykoffApp {
             }
             _ => {}
         }
+        // Closing the settings window acknowledges whatever it was showing.
+        if self.mode == AppMode::ConfigList && mode == AppMode::Idle {
+            self.notice = None;
+        }
+        self.delete_armed = None;
         self.mode = mode;
         self.mode_changed = true;
     }
 
     pub fn update_filtered_results(&mut self) {
-        let query = self.search_text.to_lowercase();
+        let query = self.search_text.trim().to_lowercase();
         if query.is_empty() {
             self.filtered_indices.clear();
         } else {
@@ -167,14 +202,32 @@ impl KeykoffApp {
             }
             Some(Entry::Group(_)) => {
                 let program_indices = flatten_group_to_programs(&self.config.entries, config_index);
+                // One failing member must not stop the rest, but it must not
+                // vanish either: collect the failures and report them.
+                let mut failures: Vec<(usize, String, String)> = Vec::new();
                 for idx in program_indices {
                     if let Some(Entry::Program(p)) = self.config.entries.get(idx) {
                         if let Err(e) = crate::launcher::launch(p) {
-                            eprintln!("group launch: '{}' failed: {}", p.name, e);
+                            crate::logfile::log(&format!("group launch: '{}' failed: {}", p.name, e));
+                            failures.push((idx, p.name.clone(), e));
                         }
                     }
                 }
-                self.set_mode(AppMode::Idle);
+                if failures.is_empty() {
+                    self.set_mode(AppMode::Idle);
+                } else {
+                    // Same treatment as a single failed launch: open the first
+                    // failing member for editing, and name any others.
+                    let (index, _, mut message) = failures.remove(0);
+                    if !failures.is_empty() {
+                        let others: Vec<&str> = failures.iter().map(|(_, n, _)| n.as_str()).collect();
+                        message.push_str(&format!(" (also failed: {})", others.join(", ")));
+                    }
+                    self.populate_program_dialog_from_index(index);
+                    self.dialog_error = Some(message);
+                    self.dialog_return_to_idle = true;
+                    self.set_mode(AppMode::EditConfig { index });
+                }
             }
             None => {
                 self.set_mode(AppMode::Idle);
@@ -213,6 +266,7 @@ impl KeykoffApp {
         self.dialog_members.clear();
         self.dialog_member_input.clear();
         self.dialog_suggestion_index = 0;
+        self.focus_member_input = false;
         self.dialog_error = None;
         self.dialog_return_to_idle = false;
     }
@@ -224,6 +278,7 @@ impl KeykoffApp {
             self.dialog_members = g.members.clone();
             self.dialog_member_input.clear();
             self.dialog_suggestion_index = 0;
+            self.focus_member_input = false;
             self.dialog_error = None;
             self.dialog_return_to_idle = false;
         }
@@ -281,12 +336,12 @@ impl KeykoffApp {
     fn commit_entry(&mut self, entry: crate::config::Entry, edit_index: Option<usize>) -> bool {
         let new_name = crate::config::entry_name(&entry).to_string();
 
-        let collides = self
-            .config
-            .entries
-            .iter()
-            .enumerate()
-            .any(|(i, e)| edit_index != Some(i) && crate::config::entry_name(e) == new_name);
+        // Case-insensitive, like the overlay's filter: "Foo" next to "foo"
+        // could not be told apart when typing.
+        let new_name_lower = new_name.to_lowercase();
+        let collides = self.config.entries.iter().enumerate().any(|(i, e)| {
+            edit_index != Some(i) && crate::config::entry_name(e).to_lowercase() == new_name_lower
+        });
         if collides {
             self.dialog_error = Some("Name already used by another entry.".into());
             return false;
@@ -296,8 +351,16 @@ impl KeykoffApp {
             .and_then(|i| self.config.entries.get(i))
             .map(|e| crate::config::entry_name(e).to_string());
 
+        // Keep the old list so a failed save leaves memory matching the disk;
+        // otherwise a retry would collide with the entry it just added.
+        let before = self.config.entries.clone();
+
         match edit_index {
-            Some(index) => self.config.entries[index] = entry,
+            Some(index) if index < self.config.entries.len() => self.config.entries[index] = entry,
+            Some(_) => {
+                self.dialog_error = Some("The entry being edited no longer exists.".into());
+                return false;
+            }
             None => self.config.entries.push(entry),
         }
 
@@ -306,6 +369,7 @@ impl KeykoffApp {
         }
 
         if let Err(e) = config::save_config(&self.config) {
+            self.config.entries = before;
             self.dialog_error = Some(format!("Failed to save: {}", e));
             return false;
         }
@@ -313,25 +377,49 @@ impl KeykoffApp {
     }
 
     /// Remove the entry at `index`, cascade-remove references to it from
-    /// groups, and persist the config.
-    pub fn delete_entry(&mut self, index: usize) {
+    /// groups, and persist the config. If the save fails nothing is removed.
+    pub fn delete_entry(&mut self, index: usize) -> Result<(), String> {
         let deleted_name = self
             .config
             .entries
             .get(index)
             .map(|e| crate::config::entry_name(e).to_string());
         let Some(name) = deleted_name else {
-            return;
+            return Ok(());
         };
+        let before = self.config.entries.clone();
         self.config.entries.remove(index);
         crate::config::cascade_delete(&mut self.config.entries, &name);
-        let _ = config::save_config(&self.config);
+        if let Err(e) = config::save_config(&self.config) {
+            self.config.entries = before;
+            return Err(format!("Failed to save: {}", e));
+        }
+        Ok(())
     }
 
-    pub fn reregister_hotkey(&mut self) {
-        let _ = self.hotkey_manager.unregister(self.hotkey);
-        self.hotkey = crate::hotkey::hotkey_from_config(&self.config);
-        let _ = self.hotkey_manager.register(self.hotkey);
+    /// Switch the global hotkey to what the config says. The new binding is
+    /// registered *before* the old one is released, so a binding that another
+    /// program owns leaves the working one in place.
+    pub fn reregister_hotkey(&mut self) -> Result<(), String> {
+        let new = crate::hotkey::hotkey_from_config(&self.config);
+        if new.id() == self.hotkey.id() {
+            if !self.hotkey_registered {
+                self.hotkey_manager.register(new).map_err(|e| e.to_string())?;
+                self.hotkey_registered = true;
+            }
+            return Ok(());
+        }
+        self.hotkey_manager.register(new).map_err(|e| e.to_string())?;
+        if self.hotkey_registered {
+            // Not fatal (the new binding is live), but the old key then stays
+            // swallowed system-wide - leave a trace.
+            if let Err(e) = self.hotkey_manager.unregister(self.hotkey) {
+                crate::logfile::log(&format!("failed to unregister the previous hotkey: {}", e));
+            }
+        }
+        self.hotkey = new;
+        self.hotkey_registered = true;
+        Ok(())
     }
 
     fn apply_mode_viewport_commands(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -339,6 +427,16 @@ impl KeykoffApp {
             return;
         }
         self.mode_changed = false;
+
+        // The dialogs set a minimum size; it stays in force until cleared and
+        // would otherwise clamp the 22px overlay (and the 1x1 idle window).
+        // Vec2::ZERO is egui-winit's "no minimum".
+        if !matches!(
+            self.mode,
+            AppMode::NewConfig | AppMode::EditConfig { .. } | AppMode::NewGroup | AppMode::EditGroup { .. }
+        ) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::Vec2::ZERO));
+        }
 
         match &self.mode {
             AppMode::Idle => {

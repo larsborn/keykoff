@@ -6,9 +6,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Quoted parameters: `"C:\My Docs\a.txt" --x` is now passed as two arguments instead of being split at every space.
+- A log file at `%APPDATA%\keykoff\keykoff.log`. The release build has no console, so until now diagnostics and panic messages were lost.
+- Problems are shown in the settings window instead of being dropped: a failed save, a hotkey that could not be registered, autostart registry errors, and a `config.json` that could not be loaded at startup (with the path of the backup).
+- Positioning tab: a "Reset to default position" button, for an overlay that ended up off-screen.
+- Autostart tab: when the registered entry points at a different `keykoff.exe` (it was moved, or a debug build registered itself), the tab shows that path and offers to repoint it.
+
+### Changed
+
+- New application icon (a "K" keycap with a lightning badge). The tray shows the same icon instead of the plain teal square.
+- A digit typed in the overlay is treated as part of the name when it still matches an entry, so names like `vs2022` can be typed while results are showing. A digit that matches nothing launches the numbered result as before. Shift/AltGr + digit never acts as a shortcut.
+- Only one keykoff runs at a time; a second start exits quietly instead of adding a second tray icon and overwriting the first instance's configuration.
+- Choosing a hotkey that another program owns now keeps the previous hotkey and says so, instead of silently leaving keykoff without any hotkey and saving the unusable choice.
+- A group launch in which a member fails to start now opens that member for editing with the error, as a single failed launch does. The other members are still started.
+- The Positioning tab accepts negative coordinates (monitors left of or above the primary one) and saves when the drag ends rather than on every movement.
+- The Browse dialog no longer offers `.ps1`; launching one explains how to run it via `powershell.exe -File`.
+- The autostart entry is written with quotes around the path.
+- Delete (in the Commands list and in the edit dialogs) asks for a second click before removing an entry.
+- Entry names must be unique regardless of case, matching the overlay's case-insensitive search.
+- Unticking the only hotkey modifier is refused instead of silently switching to the other modifier.
+- In the group dialog, the error line and the buttons stay at the bottom of the window; suggestions and members scroll above them.
+- Forced foreground activation (the only path that synthesizes input) and a failed startup of the window are written to `keykoff.log`.
+
 ### Fixed
 
-- Console programs (a terminal file manager, a shell, anything built for a console) exited immediately when launched: every child was started detached, so a console-subsystem executable had no console and no standard handles. The launcher now reads the executable's PE header and gives console programs a console window of their own (`CREATE_NEW_CONSOLE`); GUI programs are started detached as before.
+- Console programs (a terminal file manager, a shell, anything built for a console) exited immediately when launched: every child was started detached, so a console-subsystem executable had no console and no standard handles. The launcher now reads the executable's PE header and gives console programs a console window of their own (`CREATE_NEW_CONSOLE`); GUI programs are started detached as before. This also covers programs given by bare name and found on `PATH` (`cmd`, `python`) and `.bat`/`.cmd` files. Only the header is read, not the whole executable.
+- After a New/Edit dialog had been open, its minimum window size stayed in force for the overlay.
+- A save that failed left the new entry in memory, so retrying reported "Name already used by another entry"; a delete that failed to save looked successful until the next start. Both now leave the list unchanged and show the error.
+- `config.json` is written to a temporary file and renamed into place, so a crash mid-write can't truncate it.
+- A `config.json` that exists but can't be read at all is now backed up like one that can't be parsed, and a later backup no longer overwrites an earlier one (`config.json.bak.1`, ...). A UTF-8 byte-order mark is accepted.
+- An entry without `parameters` or `working_directory` no longer makes the whole configuration fail to load.
+- A hand-edited configuration can no longer register a bare F-key as the global hotkey, and an unknown key name no longer shows one key while registering another.
+- Autostart from a network share wrote an invalid `UNC\server\share\...` path.
+- In the group dialog, Enter with text in the member box that matches nothing no longer saves the group and drops the text.
+- A query consisting only of spaces no longer opens the New dialog; surrounding spaces are ignored when filtering.
+- A very long caption can no longer make the overlay wider than the screen.
+- In the group dialog, adding a member with Enter left the member box without focus, so typing the next member went nowhere and the following Enter saved the group. Focus now returns to the member box. The Save button no longer drops text still in that box.
+- Enter in an empty overlay left it open but ignoring the keyboard until the hotkey was pressed again.
+- An Enter held slightly too long no longer saves and closes the dialog it has just opened (which hid the error after a failed launch).
+- Deleting an entry in the Commands list cleared an unrelated message at the top of the settings window.
+- A `config.json` that was locked for a moment at startup is retried; if it can neither be loaded nor backed up, keykoff no longer saves over it until a backup succeeds.
+- A Positioning or Hotkey change that could not be saved is undone instead of staying active until the next start.
+- A console program given by bare name could be started without a console when an extensionless file of the same name (a shell shim) came earlier on `PATH`; a path without `.exe` now prefers `name.exe` as Windows does.
+- The overlay redrew continuously while open, and measured its rows with a larger font than they are drawn in (so it was wider than needed).
+- A working directory that is a file is reported as such instead of failing with an unrelated launch error; out-of-range overlay coordinates in a hand-edited file are clamped.
 
 ## [1.2.1] - 2026-08-12
 

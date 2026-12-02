@@ -7,18 +7,39 @@ pub struct TrayState {
     pub quit_id: tray_icon::menu::MenuId,
 }
 
-pub fn create_tray_icon() -> (TrayIcon, TrayState) {
-    let mut icon_data = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32u8 {
-        for x in 0..32u8 {
-            // Simple gradient icon: teal with slight variation
-            let r = (x * 2).min(60);
-            let g = 140 + (y * 3).min(115);
-            let b = 180 + (x * 2).min(75);
-            icon_data.extend_from_slice(&[r, g, b, 255]);
+/// Resource ordinal `winresource::set_icon` gives the exe icon in `build.rs`.
+const EXE_ICON_ORDINAL: u16 = 1;
+
+/// 32x32 RGBA copy of `assets/keykoff.ico`, used when the resource can't be loaded.
+const FALLBACK_RGBA: &[u8] = include_bytes!("../assets/tray_32.rgba");
+
+/// Size of a notification-area icon at the current DPI (16px at 100%).
+fn small_icon_size() -> Option<(u32, u32)> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+/// The tray shows the same icon as the exe. Asking for the small-icon size
+/// lets Windows pick the matching image from the .ico instead of shrinking
+/// the 32px one.
+fn load_icon() -> Icon {
+    match Icon::from_resource(EXE_ICON_ORDINAL, small_icon_size()) {
+        Ok(icon) => icon,
+        Err(e) => {
+            crate::logfile::log(&format!("tray icon resource not loaded, using fallback: {e}"));
+            Icon::from_rgba(FALLBACK_RGBA.to_vec(), 32, 32).unwrap()
         }
     }
-    let icon = Icon::from_rgba(icon_data, 32, 32).unwrap();
+}
+
+pub fn create_tray_icon() -> (TrayIcon, TrayState) {
+    let icon = load_icon();
 
     let open_item = MenuItem::new("Open Input", true, None);
     let edit_item = MenuItem::new("Edit Configurations", true, None);

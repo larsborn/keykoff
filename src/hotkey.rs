@@ -33,24 +33,84 @@ pub fn modifiers_from_config(config: &AppConfig) -> Modifiers {
     if config.hotkey_ctrl {
         mods |= Modifiers::CONTROL;
     }
+    // Never a bare key: as a global hotkey it would swallow that key in every
+    // application. `AppConfig::normalize` already guarantees a modifier for
+    // loaded configs; this covers any other path.
+    if mods.is_empty() {
+        mods = Modifiers::ALT;
+    }
     mods
 }
 
 pub fn hotkey_from_config(config: &AppConfig) -> HotKey {
-    let mods = modifiers_from_config(config);
-    let code = code_from_name(&config.hotkey_key);
-    HotKey::new(if mods.is_empty() { None } else { Some(mods) }, code)
+    HotKey::new(Some(modifiers_from_config(config)), code_from_name(&config.hotkey_key))
 }
 
-pub fn create_hotkey_manager(config: &AppConfig) -> (GlobalHotKeyManager, HotKey) {
+/// Human-readable form of the configured binding, e.g. `CTRL+ALT+F10`.
+pub fn describe(config: &AppConfig) -> String {
+    let mods = if config.hotkey_alt && config.hotkey_ctrl {
+        "CTRL+ALT"
+    } else if config.hotkey_ctrl {
+        "CTRL"
+    } else {
+        "ALT"
+    };
+    format!("{}+{}", mods, config.hotkey_key)
+}
+
+/// Returns the manager, the configured binding, and whether registering it
+/// succeeded.
+pub fn create_hotkey_manager(config: &AppConfig) -> (GlobalHotKeyManager, HotKey, bool) {
     let manager = GlobalHotKeyManager::new().expect("failed to create global hotkey manager");
     let hotkey = hotkey_from_config(config);
     // Registration can fail if another app owns the binding. Don't panic —
     // the release build has no console, so a panic here is an invisible
     // startup death. The tray menu still works, and the user can pick a
-    // different binding in the Hotkey tab (which re-registers).
-    if let Err(e) = manager.register(hotkey) {
-        eprintln!("keykoff: failed to register hotkey: {}", e);
+    // different binding in the Hotkey tab (which re-registers and shows that
+    // the current one is inactive).
+    let registered = match manager.register(hotkey) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::logfile::log(&format!("failed to register hotkey {}: {}", describe(config), e));
+            false
+        }
+    };
+    (manager, hotkey, registered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_without_modifiers_never_yields_a_bare_key() {
+        let mut config = AppConfig::default();
+        config.hotkey_alt = false;
+        config.hotkey_ctrl = false;
+        assert_eq!(modifiers_from_config(&config), Modifiers::ALT);
+        assert_eq!(hotkey_from_config(&config).mods, Modifiers::ALT);
     }
-    (manager, hotkey)
+
+    #[test]
+    fn every_offered_key_maps_to_its_own_code() {
+        let codes: std::collections::HashSet<String> = AVAILABLE_KEYS
+            .iter()
+            .map(|k| format!("{:?}", code_from_name(k)))
+            .collect();
+        assert_eq!(codes.len(), AVAILABLE_KEYS.len());
+        for key in AVAILABLE_KEYS {
+            assert_eq!(format!("{:?}", code_from_name(key)), *key);
+        }
+    }
+
+    #[test]
+    fn describe_names_the_modifiers() {
+        let mut config = AppConfig::default();
+        assert_eq!(describe(&config), "ALT+F10");
+        config.hotkey_ctrl = true;
+        assert_eq!(describe(&config), "CTRL+ALT+F10");
+        config.hotkey_alt = false;
+        config.hotkey_key = "F3".into();
+        assert_eq!(describe(&config), "CTRL+F3");
+    }
 }

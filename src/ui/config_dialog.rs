@@ -70,7 +70,8 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Browse...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Executables", &["exe", "bat", "cmd", "ps1"])
+                        // No .ps1: CreateProcess can't start a script (see launcher::launch).
+                        .add_filter("Executables", &["exe", "com", "bat", "cmd"])
                         .pick_file()
                     {
                         app.dialog_executable = path.display().to_string();
@@ -133,10 +134,16 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
                 if ui.button("  Save  ").clicked() {
                     save_requested = true;
                 }
-                if is_edit {
+                if let AppMode::EditConfig { index } = app.mode {
                     ui.add_space(10.0);
-                    if ui.button("Delete").clicked() {
-                        delete_requested = true;
+                    // Two clicks: deleting can't be undone.
+                    let armed = app.delete_armed == Some(index);
+                    if ui.button(if armed { "Really delete?" } else { "Delete" }).clicked() {
+                        if armed {
+                            delete_requested = true;
+                        } else {
+                            app.delete_armed = Some(index);
+                        }
                     }
                 }
             });
@@ -146,18 +153,24 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         cancel_requested = true;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    // Not auto-repeat: the Enter that opened this dialog (no match in the
+    // overlay, or a failed launch) may still be held, and would save and close
+    // it before the error could be read.
+    if super::pressed_no_repeat(ctx, egui::Key::Enter) {
         save_requested = true;
     }
 
     if delete_requested {
         if let AppMode::EditConfig { index } = app.mode {
-            app.delete_entry(index);
-            app.set_mode(if app.dialog_return_to_idle {
-                AppMode::Idle
-            } else {
-                AppMode::ConfigList
-            });
+            match app.delete_entry(index) {
+                Ok(()) => app.set_mode(if app.dialog_return_to_idle {
+                    AppMode::Idle
+                } else {
+                    AppMode::ConfigList
+                }),
+                // Nothing was removed; stay here and say why.
+                Err(e) => app.dialog_error = Some(e),
+            }
         }
         return;
     }

@@ -13,6 +13,8 @@ enum ListAction {
     NewProgram,
     NewGroup,
     Edit(usize),
+    /// First click on Delete: ask for a second one.
+    ArmDelete(usize),
     Delete(usize),
 }
 
@@ -26,11 +28,25 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
         });
         ui.separator();
 
+        let mut dismiss = false;
+        if let Some(notice) = &app.notice {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(egui::Color32::RED, notice);
+                if ui.small_button("Dismiss").clicked() {
+                    dismiss = true;
+                }
+            });
+            ui.separator();
+        }
+        if dismiss {
+            app.notice = None;
+        }
+
         match app.config_tab {
             ConfigTab::Commands => show_commands_tab(app, ui),
             ConfigTab::Positioning => show_positioning_tab(app, ui),
             ConfigTab::Hotkey => show_hotkey_tab(app, ui),
-            ConfigTab::Autostart => show_autostart_tab(ui),
+            ConfigTab::Autostart => show_autostart_tab(app, ui),
         }
     });
 
@@ -56,11 +72,12 @@ fn show_commands_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
     ui.separator();
 
     // Calculate the widest command name for alignment
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
     let max_name_width = app
         .config
         .entries
         .iter()
-        .map(|e| ui.fonts(|f| f.layout_no_wrap(crate::config::entry_name(e).to_string(), egui::FontId::proportional(14.0), egui::Color32::WHITE).size().x))
+        .map(|e| ui.fonts(|f| f.layout_no_wrap(crate::config::entry_name(e).to_string(), font_id.clone(), egui::Color32::WHITE).size().x))
         .fold(0.0_f32, f32::max)
         + 8.0; // small padding
 
@@ -81,8 +98,11 @@ fn show_commands_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 // Right-to-left: buttons get space first, text fills the rest
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Delete").clicked() {
-                        action = Some(ListAction::Delete(i));
+                    // Deleting can't be undone (and cascades out of groups),
+                    // so it takes two clicks.
+                    let armed = app.delete_armed == Some(i);
+                    if ui.button(if armed { "Really delete?" } else { "Delete" }).clicked() {
+                        action = Some(if armed { ListAction::Delete(i) } else { ListAction::ArmDelete(i) });
                     }
                     if ui.button("Edit").clicked() {
                         action = Some(ListAction::Edit(i));
@@ -126,10 +146,31 @@ fn show_commands_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
             }
             None => {}
         },
+        Some(ListAction::ArmDelete(i)) => {
+            app.delete_armed = Some(i);
+        }
         Some(ListAction::Delete(i)) => {
-            app.delete_entry(i);
+            app.delete_armed = None;
+            // Only on failure: a success must not wipe an unrelated notice
+            // (e.g. the startup "config was unusable, backup at ..." one).
+            if let Err(e) = app.delete_entry(i) {
+                app.notice = Some(e);
+            }
         }
         None => {}
+    }
+}
+
+/// Persist a settings-tab change, reporting a failure in the notice line.
+/// Returns whether it was saved; on false the caller undoes its change so
+/// memory keeps matching config.json.
+fn save_or_report(app: &mut KeykoffApp) -> bool {
+    match config::save_config(&app.config) {
+        Ok(()) => true,
+        Err(e) => {
+            app.notice = Some(format!("Failed to save: {}", e));
+            false
+        }
     }
 }
 
@@ -139,14 +180,18 @@ fn show_positioning_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
     ui.add_space(10.0);
 
     let mut changed = false;
+    let before = (app.config.overlay_x, app.config.overlay_y, app.config.overlay_width);
+    let pos_range = -config::OVERLAY_POS_LIMIT..=config::OVERLAY_POS_LIMIT;
 
     egui::Grid::new("positioning_grid")
         .num_columns(2)
         .spacing([10.0, 8.0])
         .show(ui, |ui| {
+            // Negative values are valid: a monitor left of or above the
+            // primary one has negative screen coordinates.
             ui.label("X (pixels from left):");
             if ui
-                .add(egui::DragValue::new(&mut app.config.overlay_x).range(0.0..=10000.0).speed(1.0))
+                .add(egui::DragValue::new(&mut app.config.overlay_x).range(pos_range.clone()).speed(1.0))
                 .changed()
             {
                 changed = true;
@@ -155,7 +200,7 @@ fn show_positioning_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
 
             ui.label("Y (pixels from top):");
             if ui
-                .add(egui::DragValue::new(&mut app.config.overlay_y).range(0.0..=10000.0).speed(1.0))
+                .add(egui::DragValue::new(&mut app.config.overlay_y).range(pos_range.clone()).speed(1.0))
                 .changed()
             {
                 changed = true;
@@ -164,7 +209,11 @@ fn show_positioning_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
 
             ui.label("Width:");
             if ui
-                .add(egui::DragValue::new(&mut app.config.overlay_width).range(100.0..=2000.0).speed(1.0))
+                .add(
+                    egui::DragValue::new(&mut app.config.overlay_width)
+                        .range(config::OVERLAY_WIDTH_MIN..=config::OVERLAY_WIDTH_MAX)
+                        .speed(1.0),
+                )
                 .changed()
             {
                 changed = true;
@@ -172,8 +221,28 @@ fn show_positioning_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
             ui.end_row();
         });
 
-    if changed {
-        let _ = config::save_config(&app.config);
+    ui.add_space(10.0);
+    // The way back when the overlay ended up off-screen (e.g. a monitor was
+    // unplugged after positioning it there).
+    if ui.button("Reset to default position").clicked() {
+        let defaults = config::AppConfig::default();
+        app.config.overlay_x = defaults.overlay_x;
+        app.config.overlay_y = defaults.overlay_y;
+        app.config.overlay_width = defaults.overlay_width;
+        changed = true;
+    }
+
+    if changed && app.positioning_before.is_none() {
+        app.positioning_before = Some(before);
+    }
+    // A drag reports a change on every pointer move; write once it ends
+    // instead of rewriting the file dozens of times.
+    if !ui.input(|i| i.pointer.any_down()) {
+        if let Some(saved) = app.positioning_before.take() {
+            if !save_or_report(app) {
+                (app.config.overlay_x, app.config.overlay_y, app.config.overlay_width) = saved;
+            }
+        }
     }
 }
 
@@ -182,7 +251,11 @@ fn show_hotkey_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
     ui.label("Configure the global hotkey that opens the input overlay.");
     ui.add_space(10.0);
 
-    let mut changed = false;
+    let previous = (
+        app.config.hotkey_key.clone(),
+        app.config.hotkey_alt,
+        app.config.hotkey_ctrl,
+    );
 
     egui::Grid::new("hotkey_grid")
         .num_columns(2)
@@ -193,56 +266,103 @@ fn show_hotkey_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
                 .selected_text(&app.config.hotkey_key)
                 .show_ui(ui, |ui| {
                     for &key in hotkey::AVAILABLE_KEYS {
-                        if ui
-                            .selectable_value(&mut app.config.hotkey_key, key.to_string(), key)
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                        ui.selectable_value(&mut app.config.hotkey_key, key.to_string(), key);
                     }
                 });
             ui.end_row();
 
             ui.label("Modifiers:");
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut app.config.hotkey_alt, "ALT").changed() {
-                    changed = true;
-                }
-                if ui.checkbox(&mut app.config.hotkey_ctrl, "CTRL").changed() {
-                    changed = true;
-                }
+                ui.checkbox(&mut app.config.hotkey_alt, "ALT");
+                ui.checkbox(&mut app.config.hotkey_ctrl, "CTRL");
             });
             ui.end_row();
         });
 
-    // Ensure at least one modifier is selected
+    // At least one modifier: unticking the only one is refused (the box goes
+    // back) rather than silently switching to the other modifier.
     if !app.config.hotkey_alt && !app.config.hotkey_ctrl {
-        app.config.hotkey_alt = true;
-        changed = true;
+        app.config.hotkey_alt = previous.1;
+        app.config.hotkey_ctrl = previous.2;
+        if !app.config.hotkey_alt && !app.config.hotkey_ctrl {
+            app.config.hotkey_alt = true;
+        }
     }
 
+    let changed = app.config.hotkey_key != previous.0
+        || app.config.hotkey_alt != previous.1
+        || app.config.hotkey_ctrl != previous.2;
+
     if changed {
-        app.reregister_hotkey();
-        let _ = config::save_config(&app.config);
+        match app.reregister_hotkey() {
+            Ok(()) => {
+                if !save_or_report(app) {
+                    // Not saved: go back to the previous binding so memory,
+                    // the live registration and config.json stay in step.
+                    (app.config.hotkey_key, app.config.hotkey_alt, app.config.hotkey_ctrl) = previous;
+                    if let Err(e) = app.reregister_hotkey() {
+                        crate::logfile::log(&format!("could not restore the previous hotkey: {}", e));
+                    }
+                }
+            }
+            Err(e) => {
+                // The old binding is still registered; put the settings back
+                // so the tab and config.json keep describing what is active.
+                let rejected = hotkey::describe(&app.config);
+                (app.config.hotkey_key, app.config.hotkey_alt, app.config.hotkey_ctrl) = previous;
+                app.notice = Some(format!(
+                    "Could not register {} ({}). It is probably used by another program; keeping {}.",
+                    rejected,
+                    e,
+                    hotkey::describe(&app.config)
+                ));
+            }
+        }
     }
 
     ui.add_space(15.0);
-    let mods = if app.config.hotkey_alt && app.config.hotkey_ctrl {
-        "CTRL+ALT"
-    } else if app.config.hotkey_ctrl {
-        "CTRL"
-    } else {
-        "ALT"
-    };
-    ui.label(format!("Current hotkey: {}+{}", mods, app.config.hotkey_key));
+    ui.label(format!("Current hotkey: {}", hotkey::describe(&app.config)));
+    if !app.hotkey_registered {
+        ui.colored_label(
+            egui::Color32::RED,
+            "This hotkey is not active - another program is probably using it. Pick a different one.",
+        );
+    }
 }
 
-fn is_autostart_enabled() -> bool {
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok(run_key) = hkcu.open_subkey(AUTOSTART_REG_KEY) else {
-        return false;
-    };
-    run_key.get_value::<String, _>(AUTOSTART_VALUE_NAME).is_ok()
+/// The Run-key command line for this executable: its real path, quoted.
+fn autostart_command() -> Result<String, String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Failed to get executable path: {}", e))?;
+    // Canonicalize to resolve subst drives and junctions to real paths
+    // (subst mappings don't persist across reboots)
+    let exe_path = std::fs::canonicalize(&exe_path).unwrap_or(exe_path);
+    Ok(format!("\"{}\"", strip_verbatim_prefix(&exe_path.to_string_lossy())))
+}
+
+/// Undo the extended-length prefix `canonicalize` adds; the Run key wants a
+/// plain path. `\\?\UNC\server\share` is `\\server\share`, not `UNC\server\share`.
+fn strip_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(path).to_string()
+    }
+}
+
+/// The Run-key value currently registered for keykoff, if any.
+fn registered_autostart_command() -> Option<String> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(AUTOSTART_REG_KEY)
+        .ok()?
+        .get_value::<String, _>(AUTOSTART_VALUE_NAME)
+        .ok()
+}
+
+/// Compares Run-key commands ignoring quoting and case, so an entry written
+/// unquoted by an older keykoff still counts as pointing here.
+fn same_command(a: &str, b: &str) -> bool {
+    a.trim().trim_matches('"').eq_ignore_ascii_case(b.trim().trim_matches('"'))
 }
 
 fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -252,16 +372,8 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
         .map_err(|e| format!("Failed to open registry key: {}", e))?;
 
     if enabled {
-        let exe_path = std::env::current_exe()
-            .map_err(|e| format!("Failed to get executable path: {}", e))?;
-        // Canonicalize to resolve subst drives and junctions to real paths
-        // (subst mappings don't persist across reboots)
-        let exe_path = std::fs::canonicalize(&exe_path).unwrap_or(exe_path);
-        let exe_str = exe_path.to_string_lossy();
-        // Strip \\?\ extended-length prefix added by canonicalize
-        let exe_str = exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str);
         run_key
-            .set_value(AUTOSTART_VALUE_NAME, &exe_str)
+            .set_value(AUTOSTART_VALUE_NAME, &autostart_command()?)
             .map_err(|e| format!("Failed to set registry value: {}", e))?;
     } else {
         run_key
@@ -271,15 +383,52 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn show_autostart_tab(ui: &mut egui::Ui) {
+fn show_autostart_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
     ui.add_space(10.0);
     ui.label("Start keykoff automatically when Windows starts.");
     ui.add_space(10.0);
 
-    let mut enabled = is_autostart_enabled();
+    let registered = registered_autostart_command();
+    let mut enabled = registered.is_some();
     if ui.checkbox(&mut enabled, "Start with Windows").changed() {
         if let Err(e) = set_autostart(enabled) {
-            eprintln!("Autostart error: {}", e);
+            app.notice = Some(format!("Autostart: {}", e));
         }
+    }
+
+    // The entry may point at a keykoff.exe that has since moved (or at a
+    // debug build): it exists, so the box is ticked, but it starts the wrong
+    // thing or nothing.
+    if let (Some(registered), Ok(expected)) = (registered, autostart_command()) {
+        if !same_command(&registered, &expected) {
+            ui.add_space(10.0);
+            ui.label(format!("Autostart currently points at: {}", registered));
+            if ui.button("Point it at this keykoff.exe").clicked() {
+                if let Err(e) = set_autostart(true) {
+                    app.notice = Some(format!("Autostart: {}", e));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefixes_are_stripped() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\Tools\keykoff.exe"), r"C:\Tools\keykoff.exe");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\keykoff.exe"),
+            r"\\server\share\keykoff.exe"
+        );
+        assert_eq!(strip_verbatim_prefix(r"C:\plain.exe"), r"C:\plain.exe");
+    }
+
+    #[test]
+    fn commands_compare_ignoring_quotes_and_case() {
+        assert!(same_command(r#""C:\Tools\Keykoff.exe""#, r"c:\tools\keykoff.exe"));
+        assert!(!same_command(r"C:\old\keykoff.exe", r"C:\new\keykoff.exe"));
     }
 }

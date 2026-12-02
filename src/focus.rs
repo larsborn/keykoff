@@ -162,14 +162,16 @@ mod win {
             return false;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        // Compare the file name itself, not a suffix of the path: an unrelated
+        // "mysearchhost.exe" must not get an ESC keystroke sent to it.
+        let file_name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
         [
             "startmenuexperiencehost.exe",
             "searchhost.exe",
             "searchapp.exe",
             "shellexperiencehost.exe",
         ]
-        .iter()
-        .any(|name| path.ends_with(name))
+        .contains(&file_name)
     }
 }
 
@@ -211,9 +213,10 @@ pub fn force_foreground(frame: &eframe::Frame) {
             return;
         }
 
-        // Denied — escalate. Logged so a debug run shows which path was taken;
-        // release builds have no console.
-        eprintln!("keykoff: foreground denied, escalating");
+        // Denied — escalate. Logged to the file (release builds have no
+        // console): this is the only path that synthesizes input, so how
+        // often it runs is worth being able to look up.
+        crate::logfile::log("foreground denied, escalating to input synthesis");
 
         // Release the hotkey's own modifiers first, or the taps below turn into
         // chords (CTRL+ALT doesn't release the foreground lock, and CTRL+ESC
@@ -253,7 +256,7 @@ pub fn force_foreground(frame: &eframe::Frame) {
                 return;
             }
         }
-        eprintln!("keykoff: failed to take foreground from window {:#x}", foreground);
+        crate::logfile::log(&format!("failed to take foreground from window {:#x}", foreground));
     }
 }
 
