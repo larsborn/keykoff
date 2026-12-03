@@ -69,9 +69,24 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
     // gets first crack at Up/Down/Enter/Escape (the TextEdit doesn't consume them).
     let up_pressed = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
     let down_pressed = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
-    // Fresh presses only: an Enter still held from the overlay must not save.
-    let enter_pressed = super::pressed_no_repeat(ctx, egui::Key::Enter);
+    // An Enter still held from the overlay must not save.
+    let enter_pressed = app.fresh_enter(ctx);
     let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    // Keyboard navigation for the suggestions dropdown. Done before the rows
+    // are drawn so the newly highlighted one can be scrolled into view.
+    let highlight_moved = dropdown_open && (up_pressed || down_pressed);
+    if dropdown_open {
+        if down_pressed && app.dialog_suggestion_index + 1 < suggestions.len() {
+            app.dialog_suggestion_index += 1;
+        }
+        if up_pressed && app.dialog_suggestion_index > 0 {
+            app.dialog_suggestion_index -= 1;
+        }
+    }
+    // Enter on a Tab-focused button already *is* that button's click; it must
+    // not also count as "Save".
+    let mut button_activated = false;
 
     let mut suggestion_clicked: Option<String> = None;
     let mut remove_idx: Option<usize> = None;
@@ -103,6 +118,7 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
                     // Two clicks: deleting can't be undone.
                     let armed = app.delete_armed == Some(index);
                     if ui.button(if armed { "Really delete?" } else { "Delete" }).clicked() {
+                        button_activated = true;
                         if armed {
                             delete_clicked = true;
                         } else {
@@ -187,7 +203,11 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
                     for (i, suggestion) in suggestions.iter().enumerate() {
                         let selected = i == app.dialog_suggestion_index;
                         let label = egui::SelectableLabel::new(selected, suggestion);
-                        if ui.add(label).clicked() {
+                        let resp = ui.add(label);
+                        if selected && highlight_moved {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.clicked() {
                             suggestion_clicked = Some(suggestion.clone());
                         }
                     }
@@ -201,6 +221,7 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.label(format!("- {}", member));
                         if ui.button("x").clicked() {
+                            button_activated = true;
                             remove_idx = Some(i);
                         }
                     });
@@ -221,18 +242,8 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
         add_member(app, ctx, name);
     }
 
-    // Keyboard navigation for the suggestions dropdown.
-    if dropdown_open {
-        if down_pressed && app.dialog_suggestion_index + 1 < suggestions.len() {
-            app.dialog_suggestion_index += 1;
-        }
-        if up_pressed && app.dialog_suggestion_index > 0 {
-            app.dialog_suggestion_index -= 1;
-        }
-    }
-
     // Enter: if the dropdown is open, add the highlighted suggestion; otherwise save.
-    if enter_pressed && !suggestion_added_via_click {
+    if enter_pressed && !suggestion_added_via_click && !button_activated {
         if dropdown_open {
             if let Some(name) = suggestions.get(app.dialog_suggestion_index).cloned() {
                 add_member(app, ctx, name);
@@ -253,6 +264,10 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
                 format!("No entry that can be added matches '{}'.", pending)
             });
             save_clicked = false;
+            // Enter took the focus out of the box; put it back where the
+            // text to fix is.
+            app.focus_member_input = true;
+            ctx.request_repaint();
         }
     }
 
@@ -261,6 +276,9 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
         if dropdown_open {
             app.dialog_member_input.clear();
             app.dialog_suggestion_index = 0;
+            // Escape also clears egui's keyboard focus; stay in the box.
+            app.focus_member_input = true;
+            ctx.request_repaint();
         } else {
             cancel_clicked = true;
         }
@@ -284,7 +302,14 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
         app.set_mode(AppMode::Idle);
         return;
     }
-    if save_clicked && app.save_group_dialog() {
-        app.set_mode(if app.dialog_return_to_idle { AppMode::Idle } else { AppMode::ConfigList });
+    if save_clicked {
+        if app.save_group_dialog() {
+            app.set_mode(if app.dialog_return_to_idle { AppMode::Idle } else { AppMode::ConfigList });
+        } else {
+            // Enter took the focus away; without this the dialog shows its
+            // error and ignores the keyboard.
+            app.needs_focus = true;
+            ctx.request_repaint();
+        }
     }
 }

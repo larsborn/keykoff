@@ -263,6 +263,23 @@ pub fn force_foreground(frame: &eframe::Frame) {
 #[cfg(not(target_os = "windows"))]
 pub fn force_foreground(_frame: &eframe::Frame) {}
 
+/// Whether Enter is physically held right now. This asks the keyboard, not
+/// egui: egui's own "is this a repeat" bookkeeping is reset whenever the
+/// window loses focus, so it can't tell a held key from a new press after a
+/// launched program or a file picker took the focus for a moment.
+#[cfg(target_os = "windows")]
+pub fn enter_physically_down() -> bool {
+    const VK_RETURN: i32 = 0x0D;
+    // SAFETY: GetAsyncKeyState takes a virtual-key code and has no other
+    // preconditions.
+    unsafe { win::GetAsyncKeyState(VK_RETURN) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn enter_physically_down() -> bool {
+    false
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     #[test]

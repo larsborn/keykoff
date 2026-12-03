@@ -27,7 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Delete (in the Commands list and in the edit dialogs) asks for a second click before removing an entry.
 - Entry names must be unique regardless of case, matching the overlay's case-insensitive search.
 - Unticking the only hotkey modifier is refused instead of silently switching to the other modifier.
-- In the group dialog, the error line and the buttons stay at the bottom of the window; suggestions and members scroll above them.
+- In both edit dialogs, the error line and the buttons stay at the bottom of the window; in the group dialog suggestions and members scroll above them, and the highlighted suggestion is scrolled into view. The group dialog is taller.
+- When `config.json` could not be loaded at startup, the settings window opens with the explanation instead of keykoff starting silently with an empty list.
+- Escape in the settings window first closes an open dropdown or leaves the field being edited; only a second Escape closes the window.
 - Forced foreground activation (the only path that synthesizes input) and a failed startup of the window are written to `keykoff.log`.
 
 ### Fixed
@@ -45,7 +47,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A very long caption can no longer make the overlay wider than the screen.
 - In the group dialog, adding a member with Enter left the member box without focus, so typing the next member went nowhere and the following Enter saved the group. Focus now returns to the member box. The Save button no longer drops text still in that box.
 - Enter in an empty overlay left it open but ignoring the keyboard until the hotkey was pressed again.
-- An Enter held slightly too long no longer saves and closes the dialog it has just opened (which hid the error after a failed launch).
+- An Enter held slightly too long no longer saves and closes the dialog it has just opened (which hid the error after a failed launch); the same after confirming a Browse dialog with Enter.
+- Enter on a button reached with Tab (Browse, Delete, a member's `x`) no longer also saves the dialog.
+- A dialog that rejected a save, and the group dialog after Escape closed its dropdown, kept ignoring the keyboard until clicked.
+- Leaving the settings window while still dragging a Positioning value left the change unsaved.
 - Deleting an entry in the Commands list cleared an unrelated message at the top of the settings window.
 - A `config.json` that was locked for a moment at startup is retried; if it can neither be loaded nor backed up, keykoff no longer saves over it until a backup succeeds.
 - A Positioning or Hotkey change that could not be saved is undone instead of staying active until the next start.

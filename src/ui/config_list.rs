@@ -19,6 +19,11 @@ enum ListAction {
 }
 
 pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
+    // Escape first belongs to whatever is open or being edited (the key
+    // dropdown, a value being typed); only a bare Escape closes the window.
+    // Sampled before the UI runs, because the widgets react to the same key.
+    let escape_is_taken = ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
+
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut app.config_tab, ConfigTab::Commands, "Commands");
@@ -50,7 +55,7 @@ pub fn show(app: &mut KeykoffApp, ctx: &egui::Context) {
         }
     });
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !escape_is_taken && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.set_mode(AppMode::Idle);
     }
 }
@@ -299,9 +304,22 @@ fn show_hotkey_tab(app: &mut KeykoffApp, ui: &mut egui::Ui) {
                 if !save_or_report(app) {
                     // Not saved: go back to the previous binding so memory,
                     // the live registration and config.json stay in step.
+                    let attempted = (
+                        app.config.hotkey_key.clone(),
+                        app.config.hotkey_alt,
+                        app.config.hotkey_ctrl,
+                    );
                     (app.config.hotkey_key, app.config.hotkey_alt, app.config.hotkey_ctrl) = previous;
                     if let Err(e) = app.reregister_hotkey() {
+                        // The previous binding can't be had back (it was not
+                        // active to begin with). The new one is what is live,
+                        // so that is what the tab must show.
+                        (app.config.hotkey_key, app.config.hotkey_alt, app.config.hotkey_ctrl) = attempted;
                         crate::logfile::log(&format!("could not restore the previous hotkey: {}", e));
+                        app.notice = Some(format!(
+                            "{} is active but could not be saved; it will be lost when keykoff restarts.",
+                            hotkey::describe(&app.config)
+                        ));
                     }
                 }
             }

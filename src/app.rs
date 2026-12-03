@@ -61,6 +61,11 @@ pub struct KeykoffApp {
     /// single-line TextEdit gives focus up on Enter).
     pub focus_member_input: bool,
 
+    /// Enter was already held when a dialog opened (it is the key that opened
+    /// it) or when a file picker closed. Until it is physically released it
+    /// must not count as "Save". See `fresh_enter`.
+    pub swallow_enter: bool,
+
     /// Entry whose Delete button was clicked once; a second click deletes.
     /// Cleared on every mode change.
     pub delete_armed: Option<usize>,
@@ -106,7 +111,10 @@ impl KeykoffApp {
         hotkey_rx: mpsc::Receiver<GlobalHotKeyEvent>,
     ) -> Self {
         Self {
-            mode: AppMode::Idle,
+            // A startup problem (unusable config.json) is only shown in the
+            // settings window, so open it: otherwise the user would meet an
+            // empty launcher with no explanation.
+            mode: if notice.is_some() { AppMode::ConfigList } else { AppMode::Idle },
             mode_changed: true,
             needs_focus: false,
             focus_requested: false,
@@ -126,6 +134,7 @@ impl KeykoffApp {
             dialog_member_input: String::new(),
             dialog_suggestion_index: 0,
             focus_member_input: false,
+            swallow_enter: false,
             delete_armed: None,
             overlay_size_sent: None,
             config_tab: ConfigTab::default(),
@@ -153,8 +162,20 @@ impl KeykoffApp {
             AppMode::NewConfig | AppMode::EditConfig { .. }
             | AppMode::NewGroup | AppMode::EditGroup { .. } => {
                 self.needs_focus = true;
+                self.swallow_enter = crate::focus::enter_physically_down();
             }
             _ => {}
+        }
+        // Leaving the settings window mid-drag (Escape, tray menu): write the
+        // pending Positioning change now instead of leaving memory ahead of
+        // the file until the tab is next shown.
+        if self.mode == AppMode::ConfigList {
+            if let Some(saved) = self.positioning_before.take() {
+                if let Err(e) = config::save_config(&self.config) {
+                    (self.config.overlay_x, self.config.overlay_y, self.config.overlay_width) = saved;
+                    crate::logfile::log(&format!("positioning change not saved: {}", e));
+                }
+            }
         }
         // Closing the settings window acknowledges whatever it was showing.
         if self.mode == AppMode::ConfigList && mode == AppMode::Idle {
@@ -163,6 +184,19 @@ impl KeykoffApp {
         self.delete_armed = None;
         self.mode = mode;
         self.mode_changed = true;
+    }
+
+    /// Enter as "confirm this dialog": a press that is not the tail of the
+    /// Enter that opened the dialog. A held key keeps sending presses, and
+    /// one of those would save and close an error dialog before it is read.
+    pub fn fresh_enter(&mut self, ctx: &egui::Context) -> bool {
+        if self.swallow_enter {
+            if crate::focus::enter_physically_down() {
+                return false;
+            }
+            self.swallow_enter = false;
+        }
+        ctx.input(|i| i.key_pressed(egui::Key::Enter))
     }
 
     pub fn update_filtered_results(&mut self) {
@@ -338,18 +372,22 @@ impl KeykoffApp {
 
         // Case-insensitive, like the overlay's filter: "Foo" next to "foo"
         // could not be told apart when typing.
+        // An edit that keeps its name is never a collision: a config from
+        // before this rule may hold "Foo" and "foo", and both must stay
+        // editable.
+        let prev_name = edit_index
+            .and_then(|i| self.config.entries.get(i))
+            .map(|e| crate::config::entry_name(e).to_string());
+        let name_kept = prev_name.as_deref() == Some(new_name.as_str());
         let new_name_lower = new_name.to_lowercase();
-        let collides = self.config.entries.iter().enumerate().any(|(i, e)| {
-            edit_index != Some(i) && crate::config::entry_name(e).to_lowercase() == new_name_lower
-        });
+        let collides = !name_kept
+            && self.config.entries.iter().enumerate().any(|(i, e)| {
+                edit_index != Some(i) && crate::config::entry_name(e).to_lowercase() == new_name_lower
+            });
         if collides {
             self.dialog_error = Some("Name already used by another entry.".into());
             return false;
         }
-
-        let prev_name = edit_index
-            .and_then(|i| self.config.entries.get(i))
-            .map(|e| crate::config::entry_name(e).to_string());
 
         // Keep the old list so a failed save leaves memory matching the disk;
         // otherwise a retry would collide with the entry it just added.
@@ -468,8 +506,14 @@ impl KeykoffApp {
             }
             AppMode::NewConfig | AppMode::EditConfig { .. }
             | AppMode::NewGroup | AppMode::EditGroup { .. } => {
+                // The group dialog needs room for its dropdown and member list.
+                let height = if matches!(self.mode, AppMode::NewGroup | AppMode::EditGroup { .. }) {
+                    400.0
+                } else {
+                    300.0
+                };
                 ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(500.0, 280.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(500.0, height)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(350.0, 250.0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                     egui::WindowLevel::Normal,
